@@ -551,6 +551,12 @@ type OrderIn = {
   items: { productId: number; qty: number }[];
 };
 
+export const telegramProbe = createServerFn({ method: "POST" }).handler(async () => {
+  await requireAdmin();
+  const { probeTelegram } = await import("@/lib/telegram.server");
+  return probeTelegram();
+});
+
 export const placeOrder = createServerFn({ method: "POST" })
   .validator((data: OrderIn) => {
     const name = cleanText(data?.name, "имя", 2, 80);
@@ -623,13 +629,14 @@ export const placeOrder = createServerFn({ method: "POST" })
       const { sendTelegramMessage } = await import("@/lib/telegram.server");
       await sendTelegramMessage(message);
     } catch (err) {
-      console.error("[telegram]", err instanceof Error ? err.message : "notification failed");
+      const detail = err instanceof Error ? err.message : "notification failed";
+      console.error("[telegram]", detail);
       try {
         await sql.query(`delete from orders where id = $1`, [id]);
       } catch {
         console.error("[telegram] rollback failed", id);
       }
-      fail("Не удалось отправить заявку");
+      fail(`Не удалось отправить заявку. ${detail}`);
     }
     return { id, total };
   });

@@ -15,10 +15,11 @@ import {
   saveProduct,
   saveProductDiscount,
   setProductActive,
+  telegramProbe,
   uploadProductImage,
 } from "@/lib/shop.functions";
 
-type Tab = "products" | "orders" | "discounts";
+type Tab = "products" | "orders" | "discounts" | "telegram";
 
 type Draft = {
   id: number | null;
@@ -158,6 +159,7 @@ function Dashboard({
             ["products", "Товары"],
             ["orders", "Заказы"],
             ["discounts", "Скидки"],
+            ["telegram", "Telegram"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -180,6 +182,7 @@ function Dashboard({
         {tab === "products" ? <Products state={state} setState={setState} onError={setError} /> : null}
         {tab === "orders" ? <Orders state={state} /> : null}
         {tab === "discounts" ? <Discounts state={state} setState={setState} /> : null}
+        {tab === "telegram" ? <TelegramCheck /> : null}
       </div>
     </main>
   );
@@ -719,5 +722,47 @@ function ProductDiscountRow({
       </div>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
     </form>
+  );
+}
+
+function TelegramCheck() {
+  const [report, setReport] = useState<Awaited<ReturnType<typeof telegramProbe>> | null>(null);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function run() {
+    setError("");
+    setPending(true);
+    try {
+      setReport(await telegramProbe());
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="grid max-w-xl gap-4">
+      <Button type="button" onClick={() => void run()} disabled={pending}>
+        {pending ? "Проверка…" : "Проверить Telegram"}
+      </Button>
+      {error ? <p className="text-sm text-danger">{error}</p> : null}
+      {report ? (
+        <div className="grid gap-2 text-sm">
+          <p className="text-ink">{report.tokenPresent ? `Токен: ${report.tokenSource}` : "Токен не задан"}</p>
+          <p className={report.getMe.ok ? "text-tide" : "text-danger"}>
+            {report.getMe.ok ? `Бот: @${report.getMe.username ?? ""}` : report.getMe.error}
+          </p>
+          <ul className="grid gap-1">
+            {report.sends.map((item) => (
+              <li key={item.chatId} className={item.ok ? "text-tide" : "text-danger"}>
+                {item.chatId}: {item.ok ? "отправлено" : item.error}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
   );
 }
