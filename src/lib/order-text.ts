@@ -1,7 +1,8 @@
-import { formatPrice, waDigits } from "@/lib/format";
-import type { OrderItem } from "@/lib/types";
+import { formatPrice } from "./format.ts";
+import type { OrderItem } from "./types.ts";
 
 export function buildOrderMessage(input: {
+  id?: number;
   name: string;
   phone: string;
   address: string;
@@ -10,7 +11,7 @@ export function buildOrderMessage(input: {
   total: number;
 }): string {
   const lines = [
-    "Заказ Mr.Puff",
+    input.id ? `Заказ Mr.Puff #${input.id}` : "Заказ Mr.Puff",
     `Имя: ${input.name}`,
     `Телефон: ${input.phone}`,
     `Адрес: ${input.address}`,
@@ -24,13 +25,6 @@ export function buildOrderMessage(input: {
   }
   lines.push("");
   lines.push(`Итого: ${formatPrice(input.total)}`);
-  lines.push("Оплата только наличными");
+  lines.push("Оплата наличными");
   return lines.join("\n");
-}
-
-export function whatsappHref(phone: string, text?: string): string {
-  const digits = waDigits(phone);
-  const query = text ? `?text=${encodeURIComponent(text)}` : "";
-  if (!digits) return `https://wa.me/${query}`;
-  return `https://wa.me/${digits}${query}`;
 }

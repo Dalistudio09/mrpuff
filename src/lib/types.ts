@@ -9,6 +9,13 @@ export const FLAVOR_TAGS = [
 
 export type FlavorTag = (typeof FLAVOR_TAGS)[number]["id"];
 
+export type DiscountKind = "amount" | "percent";
+
+export type CatalogDiscount = {
+  kind: DiscountKind;
+  value: number;
+};
+
 export type Product = {
   id: number;
   brand: string;
@@ -16,6 +23,9 @@ export type Product = {
   flavor: string;
   flavorTypes: FlavorTag[];
   price: number;
+  salePrice: number;
+  discountKind: DiscountKind | null;
+  discountValue: number;
   imageUrl: string | null;
   active: boolean;
 };
@@ -44,12 +54,11 @@ export type AdminState = {
   passwordReady: boolean;
   previewHint: string | null;
   cloudinary: boolean;
-  whatsappPhone: string;
+  catalogDiscount: CatalogDiscount | null;
   products: Product[];
   orders: ShopOrder[];
 };
 
 export type StorefrontData = {
   products: Product[];
-  whatsappPhone: string;
 };

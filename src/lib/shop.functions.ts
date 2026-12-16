@@ -1,10 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import { deleteCookie, getCookie, getRequestIP, setCookie } from "@tanstack/react-start/server";
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import { isWorkspacePreview } from "@/lib/env.server";
 import { isFlavorTag } from "@/lib/flavors";
-import { buildOrderMessage, whatsappHref } from "@/lib/order-text";
-import type { AdminState, FlavorTag, OrderItem, Product, ShopOrder, StorefrontData } from "@/lib/types";
+import { buildOrderMessage } from "@/lib/order-text";
+import { chargePrice, parseDiscount, type Discount } from "@/lib/pricing";
+import type { AdminState, DiscountKind, FlavorTag, OrderItem, Product, ShopOrder, StorefrontData } from "@/lib/types";
 
 const COOKIE = "mrpuff_admin";
 const TAGS: FlavorTag[] = ["berries", "mint", "fruit", "soda", "sweet", "other"];
@@ -18,7 +19,12 @@ type ProductRow = {
   price: number;
   image_url: string | null;
   active: boolean;
+  discount_kind: string | null;
+  discount_value: number;
 };
+
+const PRODUCT_COLUMNS =
+  "id, brand, model, flavor, flavor_types, price, image_url, active, discount_kind, discount_value";
 
 type OrderRow = {
   id: number;
@@ -137,7 +143,13 @@ async function issueSession(): Promise<void> {
   setCookie(COOKIE, token, cookieOptions());
 }
 
-function mapProduct(row: ProductRow): Product {
+function rowDiscount(row: ProductRow): Discount | null {
+  return parseDiscount(row.discount_kind, Number(row.discount_value));
+}
+
+function mapProduct(row: ProductRow, catalog: Discount | null): Product {
+  const own = rowDiscount(row);
+  const price = Number(row.price);
   const flavorTypes = row.flavor_types.split(",").filter(isFlavorTag);
   return {
     id: Number(row.id),
@@ -145,7 +157,10 @@ function mapProduct(row: ProductRow): Product {
     model: row.model,
     flavor: row.flavor,
     flavorTypes,
-    price: Number(row.price),
+    price,
+    salePrice: chargePrice(price, own, catalog),
+    discountKind: own?.kind ?? null,
+    discountValue: own?.value ?? 0,
     imageUrl: row.image_url,
     active: Boolean(row.active),
   };
@@ -169,25 +184,29 @@ function parseItems(value: unknown): OrderItem[] {
 
 async function listProducts(activeOnly: boolean): Promise<Product[]> {
   const sql = await getSql();
+  const catalog = await readCatalogDiscount(sql);
   const rows = activeOnly
     ? await sql<ProductRow>`
-        select id, brand, model, flavor, flavor_types, price, image_url, active
+        select id, brand, model, flavor, flavor_types, price, image_url, active, discount_kind, discount_value
         from products
         where active = true
         order by sort_order, id
       `
     : await sql<ProductRow>`
-        select id, brand, model, flavor, flavor_types, price, image_url, active
+        select id, brand, model, flavor, flavor_types, price, image_url, active, discount_kind, discount_value
         from products
         order by sort_order, id
       `;
-  return rows.map(mapProduct);
+  return rows.map((row) => mapProduct(row, catalog));
 }
 
-async function readWhatsapp(): Promise<string> {
-  const sql = await getSql();
-  const rows = await sql<{ value: string }>`select value from shop_settings where key = 'whatsapp_phone'`;
-  return rows[0]?.value ?? "";
+async function readCatalogDiscount(sql: Sql): Promise<Discount | null> {
+  const rows = await sql<{ key: string; value: string }>`
+    select key, value from shop_settings
+    where key in ('catalog_discount_kind', 'catalog_discount_value')
+  `;
+  const values = new Map(rows.map((row) => [row.key, row.value]));
+  return parseDiscount(values.get("catalog_discount_kind"), Number(values.get("catalog_discount_value")));
 }
 
 async function listOrders(): Promise<ShopOrder[]> {
@@ -218,22 +237,23 @@ async function adminPayload(authed: boolean): Promise<AdminState> {
       passwordReady: access.passwordReady,
       previewHint: access.previewHint,
       cloudinary: cloudinaryReady(),
-      whatsappPhone: "",
+      catalogDiscount: null,
       products: [],
       orders: [],
     };
   }
-  const [products, orders, whatsappPhone] = await Promise.all([
+  const sql = await getSql();
+  const [products, orders, catalogDiscount] = await Promise.all([
     listProducts(false),
     listOrders(),
-    readWhatsapp(),
+    readCatalogDiscount(sql),
   ]);
   return {
     authed: true,
     passwordReady: access.passwordReady,
     previewHint: null,
     cloudinary: cloudinaryReady(),
-    whatsappPhone,
+    catalogDiscount,
     products,
     orders,
   };
@@ -290,11 +310,25 @@ type ProductInput = {
   price: number;
   imageUrl: string | null;
   active: boolean;
+  discountKind: DiscountKind | null;
+  discountValue: number;
 };
+
+function requireDiscount(data: { kind?: unknown; value?: unknown } | null | undefined): Discount | null {
+  const kind = data?.kind;
+  if (kind == null || kind === "") return null;
+  if (kind !== "amount" && kind !== "percent") fail("Некорректная скидка");
+  const value = Number(data?.value);
+  if (!Number.isInteger(value) || value < 1) return null;
+  if (kind === "percent" && value > 100) fail("Процент скидки — от 1 до 100");
+  if (value > 1_000_000) fail("Укажите скидку целым числом в тенге");
+  return { kind, value };
+}
 
 function parseProductInput(data: ProductInput): ProductInput {
   const id = data.id == null || data.id === 0 ? null : Number(data.id);
   if (id != null && (!Number.isInteger(id) || id < 1)) fail("Некорректный товар");
+  const discount = requireDiscount({ kind: data.discountKind, value: data.discountValue });
   return {
     id,
     brand: cleanText(data.brand, "бренд", 1, 40),
@@ -304,6 +338,8 @@ function parseProductInput(data: ProductInput): ProductInput {
     price: cleanPrice(data.price),
     imageUrl: cleanImageUrl(data.imageUrl),
     active: Boolean(data.active),
+    discountKind: discount?.kind ?? null,
+    discountValue: discount?.value ?? 0,
   };
 }
 
@@ -343,8 +379,7 @@ async function uploadToCloudinary(file: File): Promise<string> {
 }
 
 export const getStorefront = createServerFn({ method: "GET" }).handler(async (): Promise<StorefrontData> => {
-  const [products, whatsappPhone] = await Promise.all([listProducts(true), readWhatsapp()]);
-  return { products, whatsappPhone };
+  return { products: await listProducts(true) };
 });
 
 export const adminState = createServerFn({ method: "GET" }).handler(async (): Promise<AdminState> => {
@@ -378,17 +413,39 @@ export const saveProduct = createServerFn({ method: "POST" })
     try {
       if (data.id == null) {
         await sql.query(
-          `insert into products (brand, model, flavor, flavor_types, price, image_url, active, sort_order)
-           values ($1, $2, $3, $4, $5, $6, $7, (select coalesce(max(sort_order), 0) + 1 from products))`,
-          [data.brand, data.model, data.flavor, types, data.price, data.imageUrl, data.active],
+          `insert into products (brand, model, flavor, flavor_types, price, image_url, active, sort_order, discount_kind, discount_value)
+           values ($1, $2, $3, $4, $5, $6, $7, (select coalesce(max(sort_order), 0) + 1 from products), $8, $9)`,
+          [
+            data.brand,
+            data.model,
+            data.flavor,
+            types,
+            data.price,
+            data.imageUrl,
+            data.active,
+            data.discountKind,
+            data.discountValue,
+          ],
         );
       } else {
         const rows = await sql.query<{ id: number }>(
           `update products
-           set brand = $1, model = $2, flavor = $3, flavor_types = $4, price = $5, image_url = $6, active = $7
-           where id = $8
+           set brand = $1, model = $2, flavor = $3, flavor_types = $4, price = $5, image_url = $6, active = $7,
+               discount_kind = $8, discount_value = $9
+           where id = $10
            returning id`,
-          [data.brand, data.model, data.flavor, types, data.price, data.imageUrl, data.active, data.id],
+          [
+            data.brand,
+            data.model,
+            data.flavor,
+            types,
+            data.price,
+            data.imageUrl,
+            data.active,
+            data.discountKind,
+            data.discountValue,
+            data.id,
+          ],
         );
         if (!rows[0]) fail("Товар не найден");
       }
@@ -425,20 +482,37 @@ export const deleteProduct = createServerFn({ method: "POST" })
     return adminPayload(true);
   });
 
-export const saveWhatsapp = createServerFn({ method: "POST" })
-  .validator((data: { phone?: string }) => {
-    const phone = typeof data?.phone === "string" ? data.phone.trim() : "";
-    if (phone && !/^[0-9+\s()-]{8,20}$/.test(phone)) fail("Некорректный номер WhatsApp");
-    return { phone };
-  })
+export const saveCatalogDiscount = createServerFn({ method: "POST" })
+  .validator((data: { kind?: DiscountKind | null; value?: number }) => ({
+    discount: requireDiscount(data),
+  }))
   .handler(async ({ data }) => {
     await requireAdmin();
     const sql = await getSql();
     await sql.query(
-      `insert into shop_settings (key, value) values ('whatsapp_phone', $1)
+      `insert into shop_settings (key, value) values
+         ('catalog_discount_kind', $1),
+         ('catalog_discount_value', $2)
        on conflict (key) do update set value = excluded.value`,
-      [data.phone],
+      [data.discount?.kind ?? "", String(data.discount?.value ?? 0)],
     );
+    return adminPayload(true);
+  });
+
+export const saveProductDiscount = createServerFn({ method: "POST" })
+  .validator((data: { id?: number; kind?: DiscountKind | null; value?: number }) => {
+    const id = Number(data?.id);
+    if (!Number.isInteger(id) || id < 1) fail("Некорректный товар");
+    return { id, discount: requireDiscount(data) };
+  })
+  .handler(async ({ data }) => {
+    await requireAdmin();
+    const sql = await getSql();
+    const rows = await sql.query<{ id: number }>(
+      `update products set discount_kind = $1, discount_value = $2 where id = $3 returning id`,
+      [data.discount?.kind ?? null, data.discount?.value ?? 0, data.id],
+    );
+    if (!rows[0]) fail("Товар не найден");
     return adminPayload(true);
   });
 
@@ -505,8 +579,9 @@ export const placeOrder = createServerFn({ method: "POST" })
     const sql = await getSql();
     const ids = [...new Set(data.items.map((item) => item.productId))];
     const placeholders = ids.map((_, index) => `$${index + 1}`).join(", ");
+    const catalog = await readCatalogDiscount(sql);
     const rows = await sql.query<ProductRow>(
-      `select id, brand, model, flavor, flavor_types, price, image_url, active
+      `select ${PRODUCT_COLUMNS}
        from products where id in (${placeholders})`,
       ids,
     );
@@ -515,12 +590,13 @@ export const placeOrder = createServerFn({ method: "POST" })
     for (const item of data.items) {
       const row = byId.get(item.productId);
       if (!row || !row.active) fail("Некоторые позиции недоступны. Обновите каталог.");
+      const product = mapProduct(row, catalog);
       items.push({
-        productId: Number(row.id),
-        brand: row.brand,
-        model: row.model,
-        flavor: row.flavor,
-        price: Number(row.price),
+        productId: product.id,
+        brand: product.brand,
+        model: product.model,
+        flavor: product.flavor,
+        price: product.salePrice,
         qty: item.qty,
       });
     }
@@ -535,6 +611,7 @@ export const placeOrder = createServerFn({ method: "POST" })
     const id = Number(inserted[0]?.id);
     if (!id) fail("Не удалось сохранить заявку. Попробуйте ещё раз.");
     const message = buildOrderMessage({
+      id,
       name: data.name,
       phone: data.phone,
       address: data.address,
@@ -542,6 +619,17 @@ export const placeOrder = createServerFn({ method: "POST" })
       items,
       total,
     });
-    const phone = "+7 707 909 80 70";
-    return { id, total, whatsappUrl: whatsappHref(phone, message) };
+    try {
+      const { sendTelegramMessage } = await import("@/lib/telegram.server");
+      await sendTelegramMessage(message);
+    } catch (err) {
+      console.error("[telegram]", err instanceof Error ? err.message : "notification failed");
+      try {
+        await sql.query(`delete from orders where id = $1`, [id]);
+      } catch {
+        console.error("[telegram] rollback failed", id);
+      }
+      fail("Не удалось отправить заявку");
+    }
+    return { id, total };
   });
