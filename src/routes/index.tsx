@@ -9,5 +9,5 @@ export const Route = createFileRoute("/")({
 
 function Home() {
   const data = Route.useLoaderData();
-  return <Storefront products={data.products} whatsappPhone={data.whatsappPhone} />;
+  return <Storefront products={data.products} />;
 }

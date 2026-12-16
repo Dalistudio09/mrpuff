@@ -2,21 +2,23 @@ import { useMemo, useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { Button, fieldClass } from "@/components/button";
 import { DeviceArt } from "@/components/device-art";
+import { PriceTag } from "@/components/price-tag";
 import { cn } from "@/lib/cn";
-import { FLAVOR_TAGS, type AdminState, type FlavorTag, type Product } from "@/lib/types";
+import { FLAVOR_TAGS, type AdminState, type DiscountKind, type FlavorTag, type Product } from "@/lib/types";
 import { inferFlavorTags, lineKey } from "@/lib/flavors";
 import { formatPrice, formatWhen } from "@/lib/format";
 import {
   adminLogin,
   adminLogout,
   deleteProduct,
+  saveCatalogDiscount,
   saveProduct,
-  saveWhatsapp,
+  saveProductDiscount,
   setProductActive,
   uploadProductImage,
 } from "@/lib/shop.functions";
 
-type Tab = "products" | "orders" | "settings";
+type Tab = "products" | "orders" | "discounts";
 
 type Draft = {
   id: number | null;
@@ -25,6 +27,8 @@ type Draft = {
   flavor: string;
   flavorTypes: FlavorTag[];
   price: string;
+  discountKind: DiscountKind;
+  discountValue: string;
   imageUrl: string | null;
   active: boolean;
 };
@@ -36,6 +40,8 @@ const emptyDraft = (): Draft => ({
   flavor: "",
   flavorTypes: [],
   price: "",
+  discountKind: "percent",
+  discountValue: "",
   imageUrl: null,
   active: true,
 });
@@ -151,7 +157,7 @@ function Dashboard({
           [
             ["products", "Товары"],
             ["orders", "Заказы"],
-            ["settings", "WhatsApp"],
+            ["discounts", "Скидки"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -173,7 +179,7 @@ function Dashboard({
       <div className="mt-8">
         {tab === "products" ? <Products state={state} setState={setState} onError={setError} /> : null}
         {tab === "orders" ? <Orders state={state} /> : null}
-        {tab === "settings" ? <Settings state={state} setState={setState} /> : null}
+        {tab === "discounts" ? <Discounts state={state} setState={setState} /> : null}
       </div>
     </main>
   );
@@ -216,6 +222,7 @@ function Products({
     onError("");
     try {
       const price = Number(draft.price);
+      const discountValue = Number(draft.discountValue);
       setState(
         await saveProduct({
           data: {
@@ -227,6 +234,8 @@ function Products({
             price,
             imageUrl: draft.imageUrl,
             active: draft.active,
+            discountKind: discountValue > 0 ? draft.discountKind : null,
+            discountValue: discountValue > 0 ? discountValue : 0,
           },
         }),
       );
@@ -319,6 +328,19 @@ function Products({
               Цена, ₸
               <input required inputMode="numeric" value={draft.price} onChange={(event) => setDraft({ ...draft, price: event.target.value.replace(/\D/g, "") })} className={fieldClass} />
             </label>
+            <div className="grid gap-2 text-sm text-mist">
+              Скидка
+              <div className="flex flex-wrap items-center gap-2">
+                <KindToggle kind={draft.discountKind} onChange={(discountKind) => setDraft({ ...draft, discountKind })} />
+                <input
+                  inputMode="numeric"
+                  value={draft.discountValue}
+                  placeholder={draft.discountKind === "percent" ? "Процент" : "Сумма"}
+                  onChange={(event) => setDraft({ ...draft, discountValue: event.target.value.replace(/\D/g, "") })}
+                  className={cn(fieldClass, "max-w-40")}
+                />
+              </div>
+            </div>
             <label className="flex items-end gap-3 text-sm text-ink">
               <input
                 type="checkbox"
@@ -411,7 +433,9 @@ function Products({
                       </div>
                       <div className="min-w-0 flex-1">
                         <p className="font-medium text-ink">{product.flavor}</p>
-                        <p className="mt-1 text-sm text-tide tabular-nums">{formatPrice(product.price)}</p>
+                        <p className="mt-1 text-sm text-tide">
+                          <PriceTag price={product.price} salePrice={product.salePrice} />
+                        </p>
                         <p className="mt-1 text-xs text-mist">{product.active ? "В продаже" : "Скрыт"}</p>
                       </div>
                     </div>
@@ -426,6 +450,8 @@ function Products({
                             flavor: product.flavor,
                             flavorTypes: product.flavorTypes,
                             price: String(product.price),
+                            discountKind: product.discountKind ?? "percent",
+                            discountValue: product.discountKind ? String(product.discountValue) : "",
                             imageUrl: product.imageUrl,
                             active: product.active,
                           })
@@ -511,39 +537,187 @@ function Orders({ state }: { state: AdminState }) {
   );
 }
 
-function Settings({
+function KindToggle({ kind, onChange }: { kind: DiscountKind; onChange: (kind: DiscountKind) => void }) {
+  return (
+    <div className="flex gap-2">
+      {(
+        [
+          ["amount", "Сумма"],
+          ["percent", "Процент"],
+        ] as const
+      ).map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={kind === id}
+          className={cn(
+            "inline-flex h-12 items-center rounded-full border px-4 text-sm",
+            kind === id ? "border-tide bg-tide text-canvas" : "border-line text-ink",
+          )}
+          onClick={() => onChange(id)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Discounts({
   state,
   setState,
 }: {
   state: AdminState;
   setState: (state: AdminState) => void;
 }) {
-  const [phone, setPhone] = useState(state.whatsappPhone);
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<DiscountKind>(state.catalogDiscount?.kind ?? "percent");
+  const [value, setValue] = useState(state.catalogDiscount ? String(state.catalogDiscount.value) : "");
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [pending, setPending] = useState(false);
 
-  async function save(event: FormEvent) {
-    event.preventDefault();
+  const products = useMemo(() => {
+    const tokens = query.toLocaleLowerCase("ru").split(/\s+/).filter(Boolean);
+    return state.products.filter((product) => {
+      if (tokens.length === 0) return true;
+      const hay = `${product.brand} ${product.model} ${product.flavor}`.toLocaleLowerCase("ru");
+      return tokens.every((token) => hay.includes(token));
+    });
+  }, [query, state.products]);
+
+  async function saveCatalog(discount: { kind: DiscountKind; value: number } | null) {
     setError("");
     setSaved(false);
+    setPending(true);
     try {
-      setState(await saveWhatsapp({ data: { phone } }));
+      const next = await saveCatalogDiscount({
+        data: { kind: discount?.kind ?? null, value: discount?.value ?? 0 },
+      });
+      setState(next);
       setSaved(true);
+      if (!discount) setValue("");
     } catch (err) {
       setError(messageOf(err));
+    } finally {
+      setPending(false);
     }
   }
 
   return (
-    <form className="grid max-w-md gap-4" onSubmit={save}>
-      <p className="text-sm text-mist">Номер, на который откроется WhatsApp при оформлении. Пока пусто — заявка сохранится, а WhatsApp откроется без заранее выбранного чата.</p>
-      <label className="grid gap-2 text-sm text-mist">
-        Номер WhatsApp
-        <input value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="7XXXXXXXXXX" className={fieldClass} />
-      </label>
+    <div className="grid gap-10">
+      <form
+        className="grid max-w-xl gap-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void saveCatalog({ kind, value: Number(value) });
+        }}
+      >
+        <h2 className="font-display text-3xl text-ink italic">Весь ассортимент</h2>
+        <p className="text-sm text-mist">Скидка на товар заменяет скидку на весь ассортимент.</p>
+        <KindToggle kind={kind} onChange={setKind} />
+        <label className="grid max-w-xs gap-2 text-sm text-mist">
+          {kind === "percent" ? "Процент" : "Сумма, ₸"}
+          <input
+            inputMode="numeric"
+            value={value}
+            onChange={(event) => setValue(event.target.value.replace(/\D/g, ""))}
+            className={fieldClass}
+          />
+        </label>
+        {error ? <p className="text-sm text-danger">{error}</p> : null}
+        {saved ? <p className="text-sm text-tide">Сохранено</p> : null}
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" disabled={pending || !value}>
+            Сохранить
+          </Button>
+          {state.catalogDiscount ? (
+            <Button type="button" variant="danger" disabled={pending} onClick={() => void saveCatalog(null)}>
+              Удалить
+            </Button>
+          ) : null}
+        </div>
+      </form>
+      <div className="grid gap-4">
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Найти товар"
+          className={cn(fieldClass, "max-w-sm")}
+        />
+        {products.map((product) => (
+          <ProductDiscountRow key={product.id} product={product} onSaved={setState} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ProductDiscountRow({
+  product,
+  onSaved,
+}: {
+  product: Product;
+  onSaved: (state: AdminState) => void;
+}) {
+  const [kind, setKind] = useState<DiscountKind>(product.discountKind ?? "percent");
+  const [value, setValue] = useState(product.discountKind ? String(product.discountValue) : "");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function persist(next: { kind: DiscountKind; value: number } | null) {
+    setError("");
+    setPending(true);
+    try {
+      onSaved(
+        await saveProductDiscount({
+          data: { id: product.id, kind: next?.kind ?? null, value: next?.value ?? 0 },
+        }),
+      );
+      if (!next) {
+        setValue("");
+        setKind("percent");
+      }
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form
+      className="grid gap-3 rounded-xl border border-line bg-panel p-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void persist({ kind, value: Number(value) });
+      }}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="font-medium text-ink">
+          {product.brand} {product.model} — {product.flavor}
+        </p>
+        <PriceTag price={product.price} salePrice={product.salePrice} className="text-sm text-tide" />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <KindToggle kind={kind} onChange={setKind} />
+        <input
+          inputMode="numeric"
+          value={value}
+          placeholder={kind === "percent" ? "Процент" : "Сумма"}
+          onChange={(event) => setValue(event.target.value.replace(/\D/g, ""))}
+          className={cn(fieldClass, "max-w-40")}
+        />
+        <Button type="submit" disabled={pending || !value}>
+          Сохранить
+        </Button>
+        {product.discountKind ? (
+          <Button type="button" variant="danger" disabled={pending} onClick={() => void persist(null)}>
+            Удалить
+          </Button>
+        ) : null}
+      </div>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
-      {saved ? <p className="text-sm text-tide">Сохранено</p> : null}
-      <Button type="submit">Сохранить</Button>
     </form>
   );
 }
